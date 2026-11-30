@@ -10,8 +10,8 @@
 (push "~/common-lisp/lem-pareto/" asdf:*central-registry*)
 (asdf:load-system :lem-pareto)
 
-(push "~/common-lisp/organ-mode/" asdf:*central-registry*)
-(asdf:load-system :organ-mode)
+;;(push "~/common-lisp/organ-mode/" asdf:*central-registry*)
+;;(asdf:load-system :organ-mode)
 
 (add-hook lem-lisp-mode:*lisp-mode-hook* 'lem-paredit-mode:paredit-mode)
 (add-hook lem-lisp-mode:*lisp-mode-hook* 'lem-pareto-mode:pareto-mode)
@@ -73,7 +73,49 @@
   :readme-url "https://github.com/golang/tools/tree/master/gopls"
   :connection-mode :stdio)
 
-;; (lem-lsp-mode:define-language-spec (c-spec lem-c-mode:c-mode)
-;; :language-id "c"
-;; :command '("ccls")
-;; :connection-mode :stdio)
+;;; ccls is strict about the initialize request: it rejects JSON null
+;;; where the LSP spec expects a boolean, but Lem serializes the client
+;;; capabilities' false booleans as null.  Drop those false entries so
+;;; ccls sees them as absent (the default is false).
+(defun fix-ccls-client-capabilities ()
+  (when (boundp 'lem-lsp-mode::*client-capabilities-text*)
+    (labels ((walk (node)
+               (typecase node
+                 (hash-table
+                  (let ((false-keys '()))
+                    (maphash (lambda (key value)
+                               (if (null value)
+                                   (push key false-keys)
+                                   (walk value)))
+                             node)
+                    (dolist (key false-keys)
+                      (remhash key node))))
+                 (vector
+                  (loop :for value :across node
+                        :do (walk value))))))
+      (let ((json (lem-lsp-base/yason-utils:parse-json
+                   lem-lsp-mode::*client-capabilities-text*)))
+        (walk json)
+        (setf lem-lsp-mode::*client-capabilities-text*
+              (with-output-to-string (out)
+                (yason:encode json out)))))))
+
+;;; ccls also rejects "workspaceFolders": null; Lem sends null here.
+;;; Send an empty array instead, which ccls accepts.
+(defmethod make-instance :around ((class-name (eql 'lsp:initialize-params))
+                                  &rest initargs
+                                  &key &allow-other-keys)
+  (let ((initargs (copy-list initargs)))
+    (when (eq (getf initargs :workspace-folders) :null)
+      (setf (getf initargs :workspace-folders) #()))
+    (apply #'call-next-method class-name initargs)))
+
+(fix-ccls-client-capabilities)
+
+(unless (lem-lsp-mode/spec:get-language-spec 'lem-c-mode:c-mode)
+  (lem-lsp-mode:define-language-spec (c-spec lem-c-mode:c-mode)
+    :language-id "c"
+    :root-uri-patterns '("compile_commands.json" "CMakeLists.txt" "Makefile"
+                          "meson.build" "build.ninja" ".ccls")
+    :command '("ccls")
+    :connection-mode :stdio))
